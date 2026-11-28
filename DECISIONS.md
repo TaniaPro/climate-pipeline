@@ -1361,6 +1361,93 @@ Who writes it — the pipeline or the agent — is open (see Open).
 Tooling: DBeaver (community) connected to the local climate DB for ad-hoc queries
 (localhost:5432, my OS user, no password).
 
+## 2026-11-28 (run history + agent tools)
+
+**meta._run_history is written by the pipeline, in a parallel branch**
+The agent stays read-only, so the pipeline records its own facts. Implemented as
+its own Airflow task, not as code at the end of run_observations_pipeline(): if
+the load crashed at station 250, code after the loop would never run, and the
+history would miss exactly the night that matters.
+Placement: a task in the main chain (load >> history >> dbt_run) was rejected —
+history always succeeds, so dbt_run (which only checks the task directly before
+it) would run after a failed load, silently removing that protection. Instead:
+  load_observations >> [dbt_run, record_run_history]
+  dbt_run >> dbt_test
+dbt_run still requires a successful load; record_run_history has
+trigger_rule="all_done" so a crashed night is recorded too. ops_agent will wait
+for both branches.
+
+**The run history table and its SQL**
+meta._run_history: run_date date PRIMARY KEY, stations_updated, total_rows
+(bigint), zero_row_stations, failed_stations, recorded_at timestamptz DEFAULT
+now(). Typed columns (unlike raw): this is our own bookkeeping, and the agent
+compares numbers.
+  - Key = run_date alone. (run_date, stations_updated) was rejected:
+    stations_updated is a measurement, not an identity — a crashed run and its
+    fix on the same day would become two rows. One row per day; a rerun updates
+    it (ON CONFLICT (run_date) DO UPDATE ... recorded_at = now()).
+  - INSERT ... SELECT from the 2026-11-25 volume query; COALESCE(SUM(row_count),
+    0) because failed downloads store NULL row_count.
+  - Dates computed in UTC explicitly: (updated_at AT TIME ZONE 'UTC')::date on
+    both sides. DATE() of a timestamptz uses the SESSION timezone — psql (UTC) and
+    DBeaver (Asia/Jerusalem) could pick different rows for the same query. The
+    stored values were always correct UTC instants; only the date conversion
+    depended on the client.
+  - Lives in sql/record_run_history.sql, run by the task as
+    `psql climate -v ON_ERROR_STOP=1 -f ...`. ON_ERROR_STOP matters: by default
+    psql keeps going and exits 0 even when the SQL fails, so Airflow would show
+    green on a broken query.
+Verified: manual test row for 2026-11-14, then Airflow wrote 2026-11-28 by itself
+(both runs all green, the second waiting its turn via max_active_runs=1).
+
+**Finding: total_rows moves naturally (reporting lag)**
+2026-11-14: 91,617 rows; 2026-11-28: 74,149 (-19%), same 491 stations and 92
+zero-row stations. The 90-day window moved 14 days: complete old days left
+(Aug 16–29), very recent days entered (Nov 15–28) that most stations haven't
+reported yet. The window picks them up on later nights. Consequence for the
+agent: "normal" must be a range learned from history, not a fixed number.
+Until there are ~14 nightly rows, only hard rules apply (stations_updated = 491,
+failed_stations = 0); the agent says when history is too short to judge. History
+can't be backfilled (the manifest only ever held the latest run), so the DAG stays
+unpaused to build it.
+
+**Airflow keeps the Mac awake: caffeinate in start_airflow.sh**
+Last line is now `caffeinate -is airflow standalone`: no idle sleep, and no system
+sleep on power, only while Airflow runs. Closing the lid still sleeps the Mac.
+Airflow is always started via the script (it activates ~/airflow-venv; a bare
+`airflow` in the project venv is "command not found"). A stray instance can be
+stopped from any terminal with `pkill -f airflow`.
+
+**Agent tools (agent/tools.py) — four functions, each tested**
+  - get_dbt_test_results(): reads climate_dbt/target/run_results.json; returns
+    which command wrote it ("which"), when ("generated_at"), the total, and only
+    the non-passing results (unique_id, status, failures, message). The file is
+    overwritten by every dbt command — after a failed dbt_run it holds run
+    results, and if dbt never ran it holds an older night's tests — so the
+    agent must check which/generated_at before trusting it. Results as dicts,
+    not tuples: the reader is an LLM, and labels say what each value means.
+    The file is read inside the function (fresh on every call; a module-level
+    read would be stale and crash the import if the file is missing). Paths built
+    from __file__ (like $0 in the start script), so it works from any folder.
+  - get_run_history(days=14): newest rows of meta._run_history. Parameter passed
+    with %s, never an f-string — the LLM chooses `days`, and psycopg2 treats it
+    strictly as a value. RealDictCursor returns labeled rows.
+  - get_task_states(run_id): Airflow REST API — log in for a token
+    (POST /auth/token), then GET the run's taskInstances. Returns only
+    task_id + state (Airflow returns ~30 fields per task). The run id is NOT
+    looked up ("latest run" would be a guess); Airflow passes it to the agent's
+    command via the {{ run_id }} template when the task starts. Rehearsed by hand
+    with curl first. timeout=30 and raise_for_status() on both calls, so a hung
+    or refused Airflow fails clearly instead of waiting forever or raising a
+    confusing KeyError. The admin password is read from Airflow's local file —
+    fine for a local setup, not for a hosted one.
+  - send_telegram(message): Telegram Bot API sendMessage. Bot created with
+    @BotFather; token and chat id stored in .env (gitignored, never in Git).
+    Takes only the text — the recipient is fixed, so the agent chooses what to
+    say, never to whom. Returns "sent" only after Telegram confirms.
+Module and function docstrings document each tool (the agent framework can use
+them as tool descriptions).
+
 ---
 
 ## Open / undecided (current)
@@ -1432,13 +1519,17 @@ Tooling: DBeaver (community) connected to the local climate DB for ad-hoc querie
   optional.
 - Tableau Public renders the chart titles in a substitute serif font (the desktop
   font isn't web-available); set titles to a web-safe font if it matters.
-- meta._run_history: who writes the nightly row — the pipeline or the agent?
-  (Read-only rule for the agent points to the pipeline.)
-- Agent setup still to do: read-only Postgres user; Telegram bot + chat id;
-  access to Airflow task states (API auth); check the existing API key/credits.
-- NEXT: ops agent v1 — run history -> the 4 tools -> agent loop -> DAG task
-  (trigger_rule="all_done") -> Telegram; then README with architecture diagram
-  and dbt lineage graph. PRCP is an optional extension, not part of "done".
+- Schema not in the repo: CREATE TABLE statements (raw.*, meta._load_manifest,
+  meta._run_history) were run by hand, so a fresh clone can't recreate the
+  database. Save them as SQL files (e.g. sql/schema.sql).
+- Agent setup still to do: read-only Postgres user for get_run_history (it uses
+  my own user for now); load .env inside the Airflow task; check the existing
+  API key/credits or use the Claude plan.
+- NEXT: agent loop (Claude Agent SDK + the 4 tools + system prompt) -> ops_agent
+  DAG task ([dbt_test, record_run_history] >> ops_agent, trigger_rule="all_done",
+  run_id via {{ run_id }}) -> first real Telegram report; then README with
+  architecture diagram and dbt lineage graph. PRCP is an optional extension,
+  not part of "done".
 
 ## Resolved (was open, now done)
 - Full backfill: all 491 loaded — DONE (2026-08-27, 52.5M rows).
@@ -1502,5 +1593,9 @@ Tooling: DBeaver (community) connected to the local climate DB for ad-hoc querie
   fct_country_trends — DONE (2026-11-24).
 - Dashboard published to Tableau Public as "Warming Trends 1990–2025" (fixed size,
   description, GitHub link) — DONE (2026-11-25).
+- meta._run_history written nightly by the pipeline (parallel all_done task) —
+  DONE (2026-11-28).
+- Agent tools: dbt results, run history, Airflow task states, Telegram — DONE
+  (2026-11-28).
 - First mart fct_station_yearly built via two intermediate models; 12,012 valid
   station-years (69.4%) — DONE (2026-10-25).
