@@ -61,7 +61,7 @@ def get_run_history(days=14):
     what "normal" looks like. If row 1's run_date is not today, the history
     task itself did not run tonight.
     """
-    conn = psycopg2.connect(dbname="climate")
+    conn = psycopg2.connect(dbname="climate", user="ops_agent")
     cursor = conn.cursor(cursor_factory=RealDictCursor)
 
     cursor.execute(
