@@ -1,8 +1,8 @@
 """Tools for the pipeline ops agent.
 
-Each function is one tool the agent may call. Three only READ (dbt results,
-run history, Airflow task states); one ACTS (send_telegram), and it is kept
-narrow: fixed recipient, text only. The agent never writes to the database or
+Each function is one tool an agent may call. Four only READ (dbt results,
+run history, Airflow task states, one task's log); one ACTS (send_telegram),
+and it is kept narrow: fixed recipient, text only. The agent never writes to the database or
 changes the pipeline (least privilege — see DECISIONS.md, 2026-11-25).
 """
 
@@ -74,22 +74,31 @@ def get_run_history(days=14):
     conn.close()
     return rows
 
-def get_task_states(run_id):
-    """Return each task's state for one DAG run, via Airflow's REST API.
+def _airflow_token():
+    """Log in to Airflow's REST API and return a short-lived access token.
 
-    run_id is given to the agent by Airflow when its task starts (templated
-    {{ run_id }}), so this always describes tonight's run, never a guess.
-    Two calls: log in for a token (admin password read from Airflow's local
-    file), then list that run's task instances. Returns [{task_id, state}].
+    Shared by every Airflow tool, so the login lives in one place. The admin
+    password is read from Airflow's local file, never stored in the repo.
+    The leading _ marks it as a helper, not a tool an agent can call.
     """
     with open(PASSWORD_FILE) as f:
         password = json.load(f)["admin"]
 
     response = requests.post(f"{AIRFLOW}/auth/token",
-                            json={"username": "admin", "password": password},
-                            timeout=30)
+                             json={"username": "admin", "password": password},
+                             timeout=30)
     response.raise_for_status()
-    token = response.json()["access_token"]
+    return response.json()["access_token"]
+
+def get_task_states(run_id):
+    """Return each task's state for one DAG run, via Airflow's REST API.
+
+    run_id is given to the agent by Airflow when its task starts (templated
+    {{ run_id }}), so this always describes tonight's run, never a guess.
+    Two calls: log in for a token (_airflow_token), then list that run's
+    task instances. Returns [{task_id, state}].
+    """
+    token = _airflow_token()
 
     url = f"{AIRFLOW}/api/v2/dags/climate_daily/dagRuns/{quote(run_id, safe='')}/taskInstances"
     response = requests.get(url, headers={"Authorization": f"Bearer {token}"},
@@ -123,3 +132,49 @@ def send_telegram(message):
     response.raise_for_status()
 
     return "sent"
+
+def get_task_log(run_id, task_id, max_lines=80):
+    """Return one task's log from one DAG run, trimmed for the triage agent.
+
+    Reads the LATEST attempt (try_number comes from Airflow), so a task that
+    was re-run gives its newest log, not the first one.
+
+    Keeps timestamp, level and event of every line, in order. Lines are NOT
+    filtered by level: the real cause is often an INFO line our script printed
+    (e.g. requests.exceptions.ConnectionError), while the ERROR line only says
+    "Task failed with exception". Timestamps stay because a gap between them
+    is evidence too (e.g. the Mac sleeping mid-run).
+
+    To fit the agent's context: drops traceback frame lines (they start with
+    spaces: '  File ...', the code line, '^^^^'), keeps the exception lines
+    themselves, and returns only the last `max_lines` lines.
+    """
+    token = _airflow_token()
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    task_url = (f"{AIRFLOW}/api/v2/dags/climate_daily/dagRuns/"
+                f"{quote(run_id, safe='')}/taskInstances/{task_id}")
+
+    # 1. Which attempt is the latest? (1, unless the task was re-run)
+    response = requests.get(task_url, headers=headers, timeout=30)
+    response.raise_for_status()
+    try_number = response.json()["try_number"]
+
+    # 2. That attempt's full log: a list of structured lines (dicts)
+    response = requests.get(f"{task_url}/logs/{try_number}?full_content=true",
+                            headers=headers, timeout=30)
+    response.raise_for_status()
+    lines = response.json()["content"]
+
+    # 3. Keep 3 fields per line; skip traceback frame lines
+    result = []
+    for line in lines:
+        event = line.get("event", "")
+        if event.startswith(" "):
+            continue
+        tmp = {}
+        tmp["timestamp"] = line.get("timestamp")
+        tmp["level"] = line.get("level")
+        tmp["event"] = event
+        result.append(tmp)
+
+    return result[-max_lines:]

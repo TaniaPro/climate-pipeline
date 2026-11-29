@@ -1570,6 +1570,89 @@ backfill -> dbt run.
   - reference/ (unrelated scratch files) removed from Git with
     `git rm -r --cached` (files kept locally) and added to .gitignore.
 
+## 2026-11-29 (evening: triage agent — agent v2)
+
+**What it is: a second agent that explains WHY a task failed**
+The ops agent could say WHAT failed (task states) but not why — on the failed
+night it said "load_observations failed" with no cause. The cause was only in
+the task's log. Chose a triage agent: it fills the exact gap the first real
+failure exposed, and it shows agent orchestration (orchestrator -> specialist).
+
+**Orchestration: the ops agent calls the triage agent as a tool**
+  - ops agent (agent/run.py) = orchestrator: decides WHEN to ask, owns the report.
+  - triage agent (agent/triage.py) = specialist: reads one task's log, returns
+    three lines — Cause / Evidence (log line + time) / Fix.
+  - The link is a tool of the ops agent, ask_triage(task_id), whose code runs
+    the triage agent (its own query(), own system prompt, own tool) and returns
+    its answer as text. The code decides what the specialist can access, not
+    the model.
+  - Why two agents and not one with a log tool:
+    1. Least privilege per role: only the triage agent reads logs; only the ops
+       agent sends messages.
+    2. Separate context: the ~80 log lines stay in the triage agent; the ops
+       agent receives 3 lines.
+    3. Cost: triage runs only on nights with a failure; a good night costs the
+       same as before.
+    4. Testable alone: python -m agent.triage <run_id> <task_id> prints the
+       diagnosis and sends nothing.
+  - Rule in the ops prompt: call ask_triage once for EVERY task with state
+    "failed" (two failed tasks = two calls). Skip "upstream_failed": those tasks
+    never ran, so they have no log. Don't call it on a night with no failure.
+  - Report gets a "Why" line; limit raised from 800 to 1000 characters.
+  - If triage breaks (API error, timeout, no answer), ask_triage catches it and
+    returns "Triage failed: ..." — the report still goes out and says the cause
+    is unknown. A broken helper must never cost the whole report.
+  - Triage's cost is printed separately (a separate agent's cost is not in the
+    ops agent's total).
+
+**run_id locked, task_id chosen**
+run_id is a fact Airflow already knows, so the code fills it in (closure in
+build_server), as in the ops agent: a model typing a long id could make a typo
+(404) or read another night's log and confidently explain the wrong failure.
+task_id is the real choice (which failed task to read), so it stays a parameter.
+
+**The log tool: get_task_log(run_id, task_id) in agent/tools.py**
+  - Airflow REST API: GET .../taskInstances/{task_id} for try_number, then
+    .../logs/{try_number}?full_content=true with Accept: application/json, which
+    returns the log as a list of structured lines.
+  - Reads the LATEST attempt (try_number from Airflow), so a re-run task gives
+    its newest log, not the first one.
+  - Keeps timestamp, level and event per line, in order. NOT filtered by level:
+    on the failed night the ERROR line only said "Task failed with exception";
+    the real cause (requests.exceptions.ConnectionError ... Connection reset by
+    peer) was an INFO line, because it was our script's output. Timestamps kept
+    because the gaps between them were the evidence (the Mac sleeping).
+  - Trimming for the agent's context: the log was 120 lines, most of them a
+    traceback. Lines starting with spaces (traceback frames: '  File ...', the
+    code line, '^^^^') are dropped; the exception lines themselves stay. Then the
+    last 80 lines. A cut by "last N lines" alone could drop the early progress
+    lines that show the gaps, because the traceback alone is ~100 lines.
+  - Login moved into one helper, _airflow_token(), used by get_task_states and
+    get_task_log — the login code had been copied, so a change to it would have
+    needed remembering two places. The leading _ marks it as a helper, not a tool.
+  - The DAG doesn't change: the ops agent is still one task and calls triage
+    itself.
+
+**Tested on the failed run of 2026-11-29 (scheduled__2026-11-29T00:00:00+00:00)**
+  - Triage alone, first try: right cause (requests ConnectionError, connection
+    reset by peer), right evidence line and times (last loaded station 5/491 at
+    00:23:21 UTC, error at 00:40:17 UTC). Two flaws: it turned two separate
+    gaps into "about 15 minutes per station", and it suggested caffeinate,
+    which already runs and doesn't stop lid-closed sleep.
+  - Fixed in the triage prompt: "describe gaps exactly: between which lines,
+    how long; never turn separate gaps into a rate", and the caffeinate fact.
+    Second try: exact gap (~17 min), no caffeinate, and it did NOT claim the
+    Mac slept — correct, the log alone can't prove that. ~$0.0009 per triage.
+  - Full flow (ops agent -> ask_triage -> Telegram): the report got its "Why"
+    line from triage, said the reset's cause is unconfirmed, and named the gaps.
+    It also flagged a conflict: triage says the load stopped at station 6, but
+    the history row says 491 / 0 failed. Expected in this test — the morning's
+    successful run had overwritten that date's history row and dbt results, so
+    an old run_id met today's data. On a real night they match. Good sign: it
+    reported the conflict instead of picking one side.
+  - Report ran a little over the 1000-character limit; acceptable for Telegram
+    (limit 4096).
+
 ---
 
 ## Open / undecided (current)
@@ -1641,11 +1724,9 @@ backfill -> dbt run.
   optional.
 - Tableau Public renders the chart titles in a substitute serif font (the desktop
   font isn't web-available); set titles to a web-safe font if it matters.
-- Agent v2 (failure triage): a tool to read the failing task's log so the report
-  can say WHY, not just what.
-- Optional next steps (project is portfolio-ready): agent v2 (read task logs
-  to explain why), PRCP modeling (own completeness rule), dashboard redesign
-  (dark theme / warming stripes), a dbt lineage-graph screenshot in the README.
+- Optional next steps (project is portfolio-ready): PRCP modeling (own
+  completeness rule), dashboard redesign (dark theme / warming stripes), a dbt
+  lineage-graph screenshot in the README.
 
 ## Resolved (was open, now done)
 - Full backfill: all 491 loaded — DONE (2026-08-27, 52.5M rows).
@@ -1723,3 +1804,5 @@ backfill -> dbt run.
   (2026-11-29).
 - First mart fct_station_yearly built via two intermediate models; 12,012 valid
   station-years (69.4%) — DONE (2026-10-25).
+- Agent v2: triage agent explains WHY a task failed (reads the task log),
+  delegated from the ops agent — DONE (2026-11-29), tested on the failed run.

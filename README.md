@@ -51,7 +51,9 @@ Tableau Public dashboard
 
 Airflow DAG climate_daily (05:15 UTC):
   load_observations ──┬──> dbt_run ──> dbt_test ───┬──> ops_agent ──> Telegram
-                      └──> record_run_history ─────┘
+                      └──> record_run_history ─────┘        │ on failure
+                                                            ▼
+                                                      triage agent (reads the log)
 ```
 
 One storage system: `raw`, `meta` and `analytics` are schemas inside one Postgres
@@ -95,20 +97,37 @@ database, not separate tiers.
 - `meta._run_history` keeps one summary row per night (stations, rows, zero-row
   stations, failures), which is how "normal" volume becomes measurable.
 
-### Ops agent (Claude Agent SDK)
-After every run, an LLM agent checks the run and sends a short Telegram report:
-what failed, the dbt test results, volume compared with recent nights, and what
-to do. It is built on least privilege:
-- three **read-only** tools (Airflow task states via the REST API, dbt's
-  `run_results.json`, the run history) and **one** narrow action tool
-  (Telegram, fixed recipient);
-- no built-in tools (no shell, no file access); at most 10 turns;
+### Agents (Claude Agent SDK): ops agent + triage agent
+After every run, an **ops agent** checks the run and sends a short Telegram
+report: what failed, the dbt test results, volume compared with recent nights,
+why it failed, and what to do.
+
+When a task failed, the ops agent delegates the *why* to a **triage agent**
+(orchestrator → specialist). The triage agent reads that task's Airflow log and
+returns three lines: cause, evidence (the log line and its time), fix. It is
+called once per failed task, as a tool of the ops agent.
+
+Both are built on least privilege:
+- **ops agent:** three read-only tools (Airflow task states via the REST API,
+  dbt's `run_results.json`, the run history), `ask_triage`, and **one** narrow
+  action tool (Telegram, fixed recipient). It cannot read logs.
+- **triage agent:** one read-only tool, the failed task's log. It cannot send
+  anything; the ops agent owns the report.
+- `run_id` is set by the code from Airflow, never chosen by a model, so both can
+  only look at tonight's run.
+- no built-in tools (no shell, no file access); a turn limit on each;
 - a dedicated Postgres role, `ops_agent`, that can only `SELECT` from
   `meta._run_history`;
 - explicit checks for stale inputs (yesterday's dbt results, a missing history
   row) before trusting them.
 
-A report costs about $0.001.
+The log reaches the triage agent trimmed: only timestamp, level and message per
+line, in order, not filtered by level (the real exception is often an INFO line
+printed by the script, while the ERROR line is generic), with traceback frame
+lines removed. If triage itself fails, the report still goes out and says the
+cause is unknown.
+
+A report costs about $0.001; triage runs only on nights with a failure.
 
 ## Repository layout
 
@@ -121,7 +140,9 @@ ingestion_pipeline_run.py  entry points: observations (backfill / daily),
                            stations, countries
 climate_dbt/               dbt project (staging, intermediate, marts, tests)
 dags/climate_daily.py      Airflow DAG
-agent/tools.py, run.py     ops agent: tools and the agent loop
+agent/tools.py             the agents' tools (plain Python functions)
+agent/run.py               ops agent (orchestrator, sends the report)
+agent/triage.py            triage agent (reads a failed task's log)
 sql/                       schema, run-history insert, agent's read-only role
 start_airflow.sh           starts Airflow with the repo's dags folder
 tableau/                   dashboard workbook
@@ -162,7 +183,8 @@ The dbt lineage graph: `dbt docs generate && dbt docs serve` from `climate_dbt/`
 - Coverage is uneven: Canada and Japan have too few usable stations for a
   reliable trend, and the station set varies slightly from year to year.
 - Runs locally on a laptop: Airflow only runs while the Mac is awake.
-- The ops agent reports *what* failed, not yet *why* (it can't read task logs).
+- Triage is only as good as the log: if the log doesn't show the cause, the
+  report says so instead of guessing.
 
 ## How this was built
 

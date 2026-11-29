@@ -1,5 +1,8 @@
 """Pipeline ops agent: checks tonight's run and sends a short report to Telegram.
 
+The orchestrator: when a task failed, it delegates the "why" to the triage
+agent (agent/triage.py) through its ask_triage tool, once per failed task.
+
 Run by Airflow as the last task of climate_daily:
     python -m agent.run <run_id>
 Needs ANTHROPIC_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID in the environment.
@@ -18,6 +21,7 @@ from claude_agent_sdk import (
 )
 
 from agent import tools
+from agent.triage import triage
 
 MODEL = "claude-haiku-5-5"   # small and cheap: enough for a daily report
 
@@ -36,13 +40,18 @@ How to work:
 - "Normal" for total_rows and zero_row_stations comes from the history. With
   fewer than 14 rows, say the history is too short to judge trends. total_rows
   naturally varies (recent days arrive late), so only flag big drops.
+- For every task with state "failed", call ask_triage once with its task_id.
+  Skip "upstream_failed" tasks: they never ran, so they have no log. On a night
+  with no failed task, don't call it.
 - Never invent numbers. Only report what the tools returned.
 
-The report (plain text, under 800 characters):
+The report (plain text, under 1000 characters):
 - First line: ✅ all good / ⚠️ needs a look / ❌ failed, plus the date.
 - Tasks: one line, which failed if any.
 - dbt tests: passed/total, and which failed.
 - Volume: stations, rows, zero-row stations, failed downloads, vs normal.
+- Why (only if a task failed): the cause and the evidence time from ask_triage,
+  shortened. If it returned "Triage failed", say the cause is unknown.
 - What to do: one or two concrete actions, or "nothing" on a good night.
 Send it with send_telegram exactly once, then stop."""
 
@@ -82,9 +91,23 @@ def build_server(run_id):
     async def send_telegram(args):
         return as_text(tools.send_telegram(args["message"]))
 
+    @tool("ask_triage",
+          "Ask the triage specialist WHY one failed task failed. It reads that task's "
+          "log and returns Cause / Evidence / Fix. Call once per failed task.",
+          {"task_id": str})
+    async def ask_triage(args):
+        # The specialist is a separate agent with its own single tool (the log).
+        # If it breaks, the report must still go out, so an error becomes text.
+        try:
+            diagnosis = await triage(run_id, args["task_id"])
+        except Exception as e:
+            diagnosis = f"Triage failed: {type(e).__name__}: {e}"
+        return {"content": [{"type": "text", "text": diagnosis}]}
+
     return create_sdk_mcp_server(
         name="ops", version="1.0.0",
-        tools=[get_task_states, get_dbt_test_results, get_run_history, send_telegram],
+        tools=[get_task_states, get_dbt_test_results, get_run_history,
+               ask_triage, send_telegram],
     )
 
 
@@ -98,6 +121,7 @@ async def main(run_id):
             "mcp__ops__get_task_states",
             "mcp__ops__get_dbt_test_results",
             "mcp__ops__get_run_history",
+            "mcp__ops__ask_triage",
             "mcp__ops__send_telegram",
         ],
         tools=[],        # no built-in tools at all: no shell, no file access
