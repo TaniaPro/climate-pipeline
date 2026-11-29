@@ -1448,6 +1448,82 @@ stopped from any terminal with `pkill -f airflow`.
 Module and function docstrings document each tool (the agent framework can use
 them as tool descriptions).
 
+## 2026-11-29 (first unattended night, loader fix, agent live)
+
+**First unattended night failed — and the history caught it**
+meta._run_history for 2026-11-29: 5 stations, 418 rows (normal: 491 / ~75–90k).
+Airflow: load_observations failed after 32 min; dbt_run and dbt_test skipped
+(upstream_failed); record_run_history ran (all_done) and recorded the 5. Both
+safety designs worked: no tables rebuilt from a broken night, and the bad night
+is on record.
+Log pattern: station 1 at 02:08, then 15 minutes of nothing, stations 2–5 in
+four seconds, 17 minutes of nothing, then an SSL handshake failure. Cause: the
+MacBook's lid was closed — it slept and woke briefly every ~15 min. caffeinate
+prevents idle sleep, not lid-closed sleep.
+
+**Schedule moved to the morning: "15 5 * * *" UTC**
+A laptop isn't reliably awake at night. 05:15 UTC = 07:15 Israel in winter, a
+time the Mac is usually open. Kept in UTC like the rest of the project; the
+trade-off is that in Israeli summer time (UTC+3) it runs at 08:15 local. The
+alternative — cron in Asia/Jerusalem via start_date tz — would follow DST
+automatically. start_date is only when the schedule may begin; there is no
+end_date, and catchup=False means past days aren't replayed.
+
+**Loader survives network errors; the manifest records why**
+The real bug the night exposed: one station's network exception crashed the
+whole loop, so 486 stations were never tried. download_station handled a bad
+HTTP status (returned None) but not an exception (timeout, SSL, connection
+error), which propagated up and killed the task.
+Fix: try/except around the download and the decompression —
+requests.RequestException (every requests network error) plus OSError/EOFError
+(a truncated gzip; BadGzipFile is an OSError). Every failure now ends the same
+way, and the loop records the station as failed and moves on.
+download_station now returns (text, error): (text, None) on success,
+(None, "status 404") or (None, "ConnectTimeout: ...") on failure. The loop saves
+`error` in the manifest instead of a fixed "download failed", so a 404 (file
+gone — investigate) is distinguishable from a timeout (transient — retried next
+run). Tested by simulating a ConnectTimeout (monkeypatched requests.get) and by
+a real download.
+
+**The ops agent (agent/run.py) — built, tested, in the DAG**
+  - Claude Agent SDK (claude-agent-sdk 0.2.189), authenticated with an
+    ANTHROPIC_API_KEY in .env (chosen over the Claude-plan login: no login
+    session to expire for an unattended job). Model: a small Haiku model — a
+    daily report doesn't need a large one.
+  - agent/run.py wraps the four functions from agent/tools.py as SDK tools
+    (in-process MCP server "ops"), each with the description Claude reads.
+    run_id is filled in by the code (from the command line), never by Claude,
+    so it can only look at tonight's run.
+  - Restrictions: allowed_tools lists only the 4 tools; tools=[] removes every
+    built-in tool (no shell, no file access); max_turns=10 as a hard stop.
+  - The system prompt carries the design: call all three read tools first;
+    ignore ops_agent itself in the task list; the stale checks (dbt "which" must
+    be "test" and generated_at today; history row 1 must be today); hard rules
+    (491 stations, 0 failed); "history too short" under 14 rows; total_rows varies
+    naturally; never invent numbers; a fixed report format; send exactly once.
+  - Tool results reach Claude as JSON text (json.dumps(default=str) turns dates
+    into strings).
+  - The SDK warns that claude.ai connectors are disabled because an API key is
+    set — desirable: the agent gets my 4 tools and nothing from my account.
+First test, on the failed 2026-11-29 run: report correct in every fact — named
+the failed task and read upstream_failed as a consequence, spotted that the dbt
+results were yesterday's (stale), flagged 5 vs 491, said 3 rows is too short for
+trends, and gave the right order of actions. It could not say WHY the load failed
+(no log-reading tool) — that's the v2 triage gap. Cost: $0.001 per report, so the
+$4.84 credit lasts years; auto-reload left off.
+
+**DAG wiring**
+  ops_agent = BashOperator: cd PROJECT && set -a && source .env && set +a &&
+  .venv/bin/python -u -m agent.run '{{ run_id }}', trigger_rule="all_done".
+  The run id comes from Airflow's template, written in a plain (non-f) string so
+  the braces reach Airflow intact.
+  load_observations >> [dbt_run, record_run_history]
+  dbt_run >> dbt_test
+  [dbt_test, record_run_history] >> ops_agent
+Caught before it shipped: the arrow line had been typed but not saved — without
+it, ops_agent would have started in parallel with the load and reported on a run
+that hadn't happened.
+
 ---
 
 ## Open / undecided (current)
@@ -1522,14 +1598,14 @@ them as tool descriptions).
 - Schema not in the repo: CREATE TABLE statements (raw.*, meta._load_manifest,
   meta._run_history) were run by hand, so a fresh clone can't recreate the
   database. Save them as SQL files (e.g. sql/schema.sql).
-- Agent setup still to do: read-only Postgres user for get_run_history (it uses
-  my own user for now); load .env inside the Airflow task; check the existing
-  API key/credits or use the Claude plan.
-- NEXT: agent loop (Claude Agent SDK + the 4 tools + system prompt) -> ops_agent
-  DAG task ([dbt_test, record_run_history] >> ops_agent, trigger_rule="all_done",
-  run_id via {{ run_id }}) -> first real Telegram report; then README with
-  architecture diagram and dbt lineage graph. PRCP is an optional extension,
-  not part of "done".
+- Read-only Postgres user for get_run_history (it still connects as my own user,
+  with full rights) — the one least-privilege promise not yet kept.
+- Agent v2 (failure triage): a tool to read the failing task's log so the report
+  can say WHY, not just what.
+- First fully automatic run with the agent (07:15): verify a ✅ report.
+- NEXT: read-only Postgres user for the agent -> sql/schema.sql (repo can
+  recreate the database) -> README with architecture diagram and dbt lineage
+  graph. PRCP is an optional extension, not part of "done".
 
 ## Resolved (was open, now done)
 - Full backfill: all 491 loaded — DONE (2026-08-27, 52.5M rows).
@@ -1597,5 +1673,9 @@ them as tool descriptions).
   DONE (2026-11-28).
 - Agent tools: dbt results, run history, Airflow task states, Telegram — DONE
   (2026-11-28).
+- Loader survives network errors; manifest stores the failure reason — DONE
+  (2026-11-29).
+- Ops agent v1 built (Claude Agent SDK) and wired in as the last DAG task —
+  DONE (2026-11-29).
 - First mart fct_station_yearly built via two intermediate models; 12,012 valid
   station-years (69.4%) — DONE (2026-10-25).
