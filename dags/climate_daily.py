@@ -37,10 +37,20 @@ with DAG(
         trigger_rule="all_done",
     )
 
-    #                     ┌──> dbt_run ──> dbt_test
-    # load_observations ──┤
-    #                     └──> record_run_history
+    ops_agent = BashOperator(
+        task_id="ops_agent",
+        bash_command=(
+            f"cd {PROJECT} && set -a && source .env && set +a && "
+            ".venv/bin/python -u -m agent.run '{{ run_id }}'"
+        ),
+        trigger_rule="all_done",
+    )
+
+    #                     ┌──> dbt_run ──> dbt_test ───┐
+    # load_observations ──┤                            ├──> ops_agent
+    #                     └──> record_run_history ─────┘
 
     load_observations >> [dbt_run, record_run_history]
     dbt_run >> dbt_test
+    [dbt_test, record_run_history] >> ops_agent
 
