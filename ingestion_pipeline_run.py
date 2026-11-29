@@ -16,9 +16,10 @@ def run_observations_pipeline(daily=False):
         if not daily and is_loaded(station_id):
             continue
 
-        station_info = download_station(station_id)
+        station_info, error = download_station(station_id)
         if station_info is None:
-            record_manifest(station_id, "failed", "download failed", None)
+            # error says why: "status 404", "ConnectTimeout: ...", etc.
+            record_manifest(station_id, "failed", error, None)
             continue
 
         station_info_parsed = parse_station(station_info, station_id)

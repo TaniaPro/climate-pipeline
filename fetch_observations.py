@@ -83,15 +83,30 @@ def download_station(station_id):
     # has no header; each row is one station/date/element/value with M/Q/S
     # flags and obs-time. Decompressed in memory and returned as text, not
     # saved to disk.
+    #
+    # Returns (text, error): (text, None) on success, (None, reason) on any
+    # failure — the caller saves the reason in the manifest's error column
+    # (e.g. "status 404" vs "ConnectTimeout: ..."), records the station as
+    # failed, and moves on to the next one. Two kinds of failure:
+    #   - NOAA answers with an error status (e.g. 404, 503);
+    #   - no proper answer at all: timeout, SSL/connection error, or a
+    #     truncated file that won't decompress. These RAISE exceptions —
+    #     uncaught, one bad connection would crash the whole 491-station run
+    #     (it did, 2026-11-29, while the Mac was asleep).
     url = f"https://noaa-ghcn-pds.s3.amazonaws.com/csv.gz/by_station/{station_id}.csv.gz"
-    response = requests.get(url, timeout=30)
-
-    if response.status_code == 200:
-        text = gzip.decompress(response.content).decode()
-        return text
-    else:
-        print(f"Failed: status {response.status_code}")
-        return None
+    try:
+        response = requests.get(url, timeout=30)
+        if response.status_code != 200:
+            error = f"status {response.status_code}"
+            print(f"Failed {station_id}: {error}")
+            return None, error
+        return gzip.decompress(response.content).decode(), None
+    except (requests.RequestException, OSError, EOFError) as e:
+        # RequestException: every requests network error (timeout, SSL, ...).
+        # OSError/EOFError: a truncated gzip file (BadGzipFile is an OSError).
+        error = f"{type(e).__name__}: {e}"
+        print(f"Failed {station_id}: {error}")
+        return None, error
 
 # step 4: stamp each observation line with its source file (the station id)
 def parse_station(text, station_id):

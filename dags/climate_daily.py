@@ -6,7 +6,7 @@ PROJECT = "/Users/taniaprosku/Projects/climate-pipeline"
 
 with DAG(
     dag_id="climate_daily",
-    schedule="@daily",
+    schedule="15 5 * * *",
     start_date=pendulum.datetime(2026, 11, 1, tz="UTC"),
     catchup=False,
     max_active_runs=1,
