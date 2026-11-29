@@ -22,8 +22,9 @@ Trend of yearly **daily-high (TMAX)** anomalies, 1990–2025, in °C per decade:
 
 The European figures match the ~+0.5 °C per decade that WMO/Copernicus report for
 Europe over 1991–2021. These are daily **highs**, not mean temperature, so
-published figures won't match exactly. The dashboard "Warming Trends 1990–2025"
-is published on Tableau Public.
+published figures won't match exactly.
+
+**Dashboard:** [Warming Trends 1990–2025 on Tableau Public](https://public.tableau.com/app/profile/tania.proskurova/viz/climate_dashboard_17955841206750/Climatedashboard)
 
 ## Architecture
 
