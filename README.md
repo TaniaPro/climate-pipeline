@@ -1,118 +1,175 @@
 # Climate Pipeline
 
-A data pipeline that collects decades of daily weather records from stations
-across four continents and processes them to surface long-term warming trends.
+An end-to-end data pipeline that turns ~52 million raw daily weather readings
+from NOAA into country-level warming trends: Python ingestion → Postgres →
+dbt (with WMO data-quality rules and tests) → Airflow daily refresh → a Tableau
+Public dashboard, with an LLM ops agent that checks every run and reports to
+Telegram.
 
-## Overview
+## Results
 
-Individual hot days are weather; the trend underneath is climate. This project
-ingests raw station data from NOAA's Global Historical Climatology Network
-(GHCN-Daily), lands it in Postgres, and (in progress) models it into
-temperature-and-precipitation metrics that make the warming signal visible over
-time.
+Trend of yearly **daily-high (TMAX)** anomalies, 1990–2025, in °C per decade:
 
-The seven countries tracked — **United States, Japan, Australia, Canada,
-Germany, Spain, and France** — span four continents (North America, Asia,
-Oceania, Europe). They were chosen deliberately for two reasons: a strong
-warming signal, and deep, reliable station records. A global set tells a
-stronger story than a single-region one, and avoids the thin coverage small
-countries have in the long record.
+| Country | Warming (°C/decade) | Usable stations |
+|---|---|---|
+| Germany | +0.56 | 71 |
+| France | +0.51 | 40 |
+| Spain | +0.47 | 68 |
+| Australia | +0.38 | 34 |
+| United States | +0.16 | 24 |
+| Canada | (+0.41) | 5 — too few to report |
+| Japan | (+0.24) | 2 — too few to report |
 
-Each station is kept only if it has **both** maximum temperature (TMAX) and
-precipitation (PRCP) with continuous coverage from **1990 to 2025**, so
-temperature and rainfall can be studied at the same place over the same period.
-No single country is allowed to dominate: the set is capped at **75 stations per
-country**, giving a balanced global sample of **491 stations**.
-
-## Data source
-
-NOAA GHCN-Daily, read from the public AWS S3 bucket `noaa-ghcn-pds` — a public
-dataset of daily observations from ~127,000 weather stations worldwide. The
-pipeline reads the per-station files (`csv.gz/by_station/`), decompresses them
-in memory, and filters to the 491 selected stations. Reading the public bucket
-requires no AWS account.
+The European figures match the ~+0.5 °C per decade that WMO/Copernicus report for
+Europe over 1991–2021. These are daily **highs**, not mean temperature, so
+published figures won't match exactly. The dashboard "Warming Trends 1990–2025"
+is published on Tableau Public.
 
 ## Architecture
 
 ```
-NOAA public S3 (noaa-ghcn-pds)
-        │  fetch + parse in memory (no disk landing)
-        ▼
-   Postgres  raw schema        ← raw.observations (long/EAV), raw.stations
-        │  dbt  (planned)
-        ▼
-   staging → marts             ← typed, pivoted, aggregated tables
-        │
-        ▼
-   analysis / warming-trend metrics
+NOAA GHCN-Daily (public S3: noaa-ghcn-pds)
+   │  Python: download per station, decompress in memory, idempotent upsert
+   ▼
+Postgres  raw.*    observations (long format, all text), stations, countries
+          meta.*   _load_manifest (per-station load state), _run_history (per night)
+   │  dbt
+   ▼
+staging       stg_observations   types, units (tenths → °C/mm), QC-flag filter
+              stg_stations, stg_countries
+intermediate  int_station_monthly (table)   per station-month, missing days
+              int_station_yearly_validity   valid months per station-year
+              int_station_normals           1991–2020 normal per station
+marts         fct_station_yearly            valid station-years only
+              fct_station_anomalies         yearly value − station normal
+              fct_country_yearly_anomalies  country-year average anomaly
+              fct_country_trends            slope (°C/decade), reportable flag
+   │  CSV export
+   ▼
+Tableau Public dashboard
+
+Airflow DAG climate_daily (05:15 UTC):
+  load_observations ──┬──> dbt_run ──> dbt_test ───┬──> ops_agent ──> Telegram
+                      └──> record_run_history ─────┘
 ```
 
-One storage system (Postgres); `raw` / `staging` / `marts` are schemas
-(layers) inside it, not separate tiers. The design is cloud-shaped — Postgres
-maps to a cloud warehouse and local execution to managed orchestration as a
-substrate swap if scale ever demands it, with no redesign.
+One storage system: `raw`, `meta` and `analytics` are schemas inside one Postgres
+database, not separate tiers.
 
-## Ingestion
+## How it works
 
-The ingestion layer is working end to end:
+### Ingestion (Python)
+- **Station roster:** 491 stations in 7 countries (US, Japan, Australia, Canada,
+  Germany, Spain, France), each with both TMAX and precipitation records spanning
+  1990–2025, capped at 75 per country. The roster is **frozen** in `raw.stations`;
+  the daily load reads it, so the station set can't drift by itself.
+- **Idempotent load:** `COPY` into a temp table, then
+  `INSERT … ON CONFLICT (station_id, obs_date, element) DO UPDATE`. Re-running
+  never duplicates.
+- **Two modes:** backfill loads each station's full history once and is
+  resumable via the manifest; **daily mode** re-downloads every station but
+  upserts only the last 90 days (NOAA revises data for 45–60 days after a month
+  ends).
+- **Per-station fault tolerance:** a timeout, SSL error or bad HTTP status marks
+  that station as failed, with the reason in the manifest, and the run continues.
 
-- **`select_stations()`** — reads the GHCN inventory and returns the 491 station
-  IDs (7 countries, TMAX + PRCP, 1990–2025 coverage, capped at 75 per country).
-- **`download_station(id)`** — fetches one station's full history from S3,
-  decompresses gzip in memory, returns the text (or `None` on a failed fetch).
-- **`parse_station(text, id)`** — stamps each row with its source file
-  (provenance) before loading.
-- **`load_observations(text)`** — idempotent bulk load: `COPY` into a temporary
-  staging table, then `INSERT … ON CONFLICT (station_id, obs_date, element) DO
-  UPDATE`. New rows insert; existing rows update in place — re-running never
-  duplicates.
-- **`run_pipeline()`** — orchestrates the loop over all 491 stations, skipping
-  any whose download fails so one bad station can't stop the run.
+### Transformation and data quality (dbt)
+- **QC flags:** values that failed NOAA's quality checks are dropped in staging.
+- **Completeness (WMO-based):** a month is valid with at most 5 missing days; a
+  year needs all 12 months valid. About 69% of station-years pass.
+- **Normals:** each station's 1991–2020 average, required to have at least 24 of
+  the 30 years (WMO's 80% rule).
+- **Anomalies and trends:** anomaly = yearly value − station normal; the country
+  trend is the least-squares slope (`regr_slope`) of yearly country anomalies,
+  × 10 for °C per decade. A country's trend is reportable only with at least 10
+  usable stations.
+- **Tests:** 16 dbt tests on the marts (`not_null`, uniqueness of each table's
+  grain, and `relationships` so no station appears that isn't in the roster).
 
-### Key properties
+### Orchestration (Airflow)
+- Runs daily at 05:15 UTC with `max_active_runs=1`, `catchup=False`.
+- `dbt_run` only runs after a successful load. `record_run_history` and
+  `ops_agent` use `trigger_rule="all_done"`, so a failed night is still recorded
+  and reported.
+- `meta._run_history` keeps one summary row per night (stations, rows, zero-row
+  stations, failures), which is how "normal" volume becomes measurable.
 
-- **No disk landing** — files are fetched and processed in memory.
-- **Idempotent** — re-running is safe; the upsert updates rather than duplicates.
-- **Provenance** — every row carries `source_file`; `loaded_at` auto-fills (UTC).
-- **Fault-tolerant** — a failed station download is skipped, not fatal.
+### Ops agent (Claude Agent SDK)
+After every run, an LLM agent checks the run and sends a short Telegram report:
+what failed, the dbt test results, volume compared with recent nights, and what
+to do. It is built on least privilege:
+- three **read-only** tools (Airflow task states via the REST API, dbt's
+  `run_results.json`, the run history) and **one** narrow action tool
+  (Telegram, fixed recipient);
+- no built-in tools (no shell, no file access); at most 10 turns;
+- a dedicated Postgres role, `ops_agent`, that can only `SELECT` from
+  `meta._run_history`;
+- explicit checks for stale inputs (yesterday's dbt results, a missing history
+  row) before trusting them.
 
-## Raw table
+A report costs about $0.001.
 
-`raw.observations` (all columns text except `loaded_at`):
+## Repository layout
 
 ```
-station_id, obs_date, element, value,
-m_flag, q_flag, s_flag, obs_time,
-source_file, loaded_at (timestamptz DEFAULT now())
-UNIQUE (station_id, obs_date, element)
+fetch_observations.py      download, parse, load observations
+fetch_stations.py          one-time roster build (raw.stations)
+fetch_countries.py         country names (raw.countries)
+record_manifest.py         manifest helpers, frozen-roster reader
+ingestion_pipeline_run.py  entry points: observations (backfill / daily),
+                           stations, countries
+climate_dbt/               dbt project (staging, intermediate, marts, tests)
+dags/climate_daily.py      Airflow DAG
+agent/tools.py, run.py     ops agent: tools and the agent loop
+sql/                       schema, run-history insert, agent's read-only role
+start_airflow.sh           starts Airflow with the repo's dags folder
+tableau/                   dashboard workbook
+DECISIONS.md               every design decision, with the reasoning
 ```
 
-Raw mirrors the source faithfully — no type conversion at this layer; casting,
-unit conversion, and pivoting happen downstream in dbt.
+## Running it
 
-## Tech stack
+Requirements: Python 3.11, PostgreSQL 16, and a database named `climate`.
 
-- **Python** — data ingestion (`requests`, `gzip`, `psycopg2`)
-- **PostgreSQL** — storage / warehouse (raw schema live and loaded)
-- **dbt** *(planned)* — staging and marts transformations
-- **Airflow** *(planned)* — scheduled, recurring incremental orchestration
-- **PySpark** *(planned)* — heavy analytical aggregation
+1. **Python packages** (project venv): `requests`, `psycopg2`, `dbt-postgres`,
+   `claude-agent-sdk`. Airflow 3.3 goes in its **own** venv, `~/airflow-venv`,
+   installed with Airflow's constraints file.
+2. **Tables:** `psql climate -f sql/schema.sql`, then
+   `psql climate -f sql/ops_agent_role.sql`.
+3. **Reference data and backfill:**
+   ```
+   python -c "from ingestion_pipeline_run import run_countries_pipeline; run_countries_pipeline()"
+   python -c "from ingestion_pipeline_run import run_stations_pipeline; run_stations_pipeline()"
+   python -c "from ingestion_pipeline_run import run_observations_pipeline; run_observations_pipeline()"
+   ```
+4. **dbt:** configure a `climate_dbt` profile in `~/.dbt/profiles.yml` (Postgres,
+   database `climate`, schema `analytics`), then from `climate_dbt/`:
+   `dbt run && dbt test`.
+5. **Secrets:** a `.env` file (gitignored) with `ANTHROPIC_API_KEY`,
+   `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+6. **Airflow:** `./start_airflow.sh`, then switch on `climate_daily` at
+   http://localhost:8080.
 
-## Status
+The dbt lineage graph: `dbt docs generate && dbt docs serve` from `climate_dbt/`.
 
-- ✅ Station selection (491 stations, verified)
-- ✅ S3 ingestion — fetch, parse, idempotent upsert load into Postgres
-- ✅ Full backfill loaded (~52.5M rows across 491 stations)
-- ⬜ Load manifest (resumability, backfill-vs-incremental switch)
-- ⬜ `raw.stations` from `ghcnd-stations.txt`
-- ⬜ Trailing-window incremental refresh (~90-day upsert)
-- ⬜ dbt models (staging → marts)
-- ⬜ Airflow scheduling
-- ⬜ Analysis / warming-trend output
+## Known limitations
+
+- Temperature only: daily highs (TMAX) are modeled; precipitation is loaded but
+  not yet modeled (it needs its own completeness rule).
+- Coverage is uneven: Canada and Japan have too few usable stations for a
+  reliable trend, and the station set varies slightly from year to year.
+- Runs locally on a laptop: Airflow only runs while the Mac is awake.
+- The ops agent reports *what* failed, not yet *why* (it can't read task logs).
+
+## How this was built
+
+Built with AI assistance (Claude), used as a tutor and pair programmer: it
+explained concepts, laid out options and wrote parts of the code. I set the
+requirements, chose between the options, tested every step against the real data,
+and documented each decision and its reasoning in DECISIONS.md.
 
 ## Design decisions
 
-Architectural choices — and the reasoning behind them, including tools
-considered and rejected (Kafka, HDFS, a cloud warehouse, a separate file lake,
-SNS/SQS push) — are documented in [DECISIONS.md](DECISIONS.md). The end-to-end
-ingestion flow is in [PIPELINE.md](PIPELINE.md).
+Every choice, with the alternatives considered and rejected, is in
+[DECISIONS.md](DECISIONS.md). The ingestion flow in detail is in
+[PIPELINE.md](PIPELINE.md).
