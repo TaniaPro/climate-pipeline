@@ -1524,6 +1524,52 @@ Caught before it shipped: the arrow line had been typed but not saved — withou
 it, ops_agent would have started in parallel with the load and reported on a run
 that hadn't happened.
 
+**First fully automatic run with the agent: ✅ (2026-11-29, 07:15 local)**
+load 491/491, dbt 16/16 tests, history recorded, agent report sent by itself.
+The report confirmed the dbt results were today's (05:25 UTC), compared volume
+with the previous runs without a false alarm (history still too short), and
+said "What to do: nothing". The 5-station history row from the failed night was
+overwritten by the full run (ON CONFLICT (run_date) upsert), as designed.
+
+**Read-only Postgres role for the agent: ops_agent**
+The last unkept least-privilege promise. get_run_history connected as my own
+user (full rights). Now a dedicated role with exactly what the agent reads:
+CREATE ROLE ops_agent LOGIN; CONNECT on the database; USAGE on schema meta;
+SELECT on meta._run_history only — not even _load_manifest. Verified by trying:
+SELECT on _run_history works; SELECT on raw.observations -> "permission denied
+for schema raw"; DELETE on _run_history -> "permission denied". Even a tricked
+agent can't write or read beyond that one table — Postgres refuses it, not the
+code. Saved as sql/ops_agent_role.sql. Honest limit: the local Postgres has no
+passwords, so the role limits WHAT can be done, not WHO can log in as it; on a
+shared server it would get a password in .env.
+
+**The schema is in the repo: sql/schema.sql**
+CREATE TABLE statements had only ever been run by hand, so a fresh clone couldn't
+recreate the database. Exported from the live database rather than retyped:
+pg_dump --schema-only --no-owner --no-privileges -n raw -n meta. Definitions
+only (no data); only the hand-made schemas (dbt rebuilds analytics); no owner
+(my username) and no grants (the agent role has its own file). Includes every
+key — notably observations_unique, which the loader's ON CONFLICT depends on.
+Fresh setup order: schema.sql -> ops_agent_role.sql -> countries + stations ->
+backfill -> dbt run.
+
+**README and PIPELINE.md rewritten; requirements.txt; reference/ out of Git**
+  - README: results first (warming table, WMO comparison, TMAX caveat), the
+    architecture and DAG, how each layer works, the agent's least-privilege
+    design and cost, repo layout, a from-scratch setup, known limitations, and a
+    direct link to the Tableau Public dashboard. The old one still listed dbt and
+    Airflow as "planned".
+  - "How this was built": states that Claude was used as a tutor and pair
+    programmer (explained concepts, laid out options, wrote parts of the code),
+    and that I set the requirements, chose between options, tested against the
+    real data and documented every decision. Never claim what isn't mine.
+  - PIPELINE.md updated to the current loader: (text, error), per-station
+    failures, backfill vs daily mode.
+  - requirements.txt from pip freeze in the project venv (105 pinned packages).
+    Airflow deliberately not in it — it lives in its own venv.
+  - reference/ (unrelated scratch files) removed from Git with
+    `git rm -r --cached` (files kept locally) and added to .gitignore.
+
 ---
 
 ## Open / undecided (current)
@@ -1595,17 +1641,11 @@ that hadn't happened.
   optional.
 - Tableau Public renders the chart titles in a substitute serif font (the desktop
   font isn't web-available); set titles to a web-safe font if it matters.
-- Schema not in the repo: CREATE TABLE statements (raw.*, meta._load_manifest,
-  meta._run_history) were run by hand, so a fresh clone can't recreate the
-  database. Save them as SQL files (e.g. sql/schema.sql).
-- Read-only Postgres user for get_run_history (it still connects as my own user,
-  with full rights) — the one least-privilege promise not yet kept.
 - Agent v2 (failure triage): a tool to read the failing task's log so the report
   can say WHY, not just what.
-- First fully automatic run with the agent (07:15): verify a ✅ report.
-- NEXT: read-only Postgres user for the agent -> sql/schema.sql (repo can
-  recreate the database) -> README with architecture diagram and dbt lineage
-  graph. PRCP is an optional extension, not part of "done".
+- Optional next steps (project is portfolio-ready): agent v2 (read task logs
+  to explain why), PRCP modeling (own completeness rule), dashboard redesign
+  (dark theme / warming stripes), a dbt lineage-graph screenshot in the README.
 
 ## Resolved (was open, now done)
 - Full backfill: all 491 loaded — DONE (2026-08-27, 52.5M rows).
@@ -1677,5 +1717,9 @@ that hadn't happened.
   (2026-11-29).
 - Ops agent v1 built (Claude Agent SDK) and wired in as the last DAG task —
   DONE (2026-11-29).
+- First fully automatic run incl. agent report: ✅ — DONE (2026-11-29).
+- Read-only role ops_agent (SELECT on meta._run_history only) — DONE (2026-11-29).
+- sql/schema.sql, requirements.txt, README + PIPELINE rewritten — DONE
+  (2026-11-29).
 - First mart fct_station_yearly built via two intermediate models; 12,012 valid
   station-years (69.4%) — DONE (2026-10-25).

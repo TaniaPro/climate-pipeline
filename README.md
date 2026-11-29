@@ -132,9 +132,11 @@ DECISIONS.md               every design decision, with the reasoning
 
 Requirements: Python 3.11, PostgreSQL 16, and a database named `climate`.
 
-1. **Python packages** (project venv): `requests`, `psycopg2`, `dbt-postgres`,
-   `claude-agent-sdk`. Airflow 3.3 goes in its **own** venv, `~/airflow-venv`,
-   installed with Airflow's constraints file.
+1. **Python packages** (project venv): `pip install -r requirements.txt`
+   (pinned versions; the main ones are `requests`, `psycopg2-binary`,
+   `dbt-postgres` and `claude-agent-sdk`). Airflow 3.3 goes in its **own** venv,
+   `~/airflow-venv`, installed with Airflow's constraints file — it is
+   deliberately not in requirements.txt.
 2. **Tables:** `psql climate -f sql/schema.sql`, then
    `psql climate -f sql/ops_agent_role.sql`.
 3. **Reference data and backfill:**
