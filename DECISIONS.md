@@ -1653,6 +1653,48 @@ task_id is the real choice (which failed task to read), so it stays a parameter.
   - Report ran a little over the 1000-character limit; acceptable for Telegram
     (limit 4096).
 
+## 2026-12-03 (dbt deadlock: threads 4 -> 1)
+
+**A night failed on a deadlock inside dbt, with nothing changed**
+dbt_run failed at 05:25 UTC on stg_countries: "deadlock detected". Process 10184
+waited for AccessExclusiveLock on relation 44920; process 10185 waited for
+AccessExclusiveLock on an object of class 2618 (pg_rewrite = a view's rule); each
+was blocked by the other. dbt_test was upstream_failed; load, run history and the
+ops agent ran. Code and config were unchanged since the last green night, so a
+timing race, not a change.
+
+**Cause: two dbt threads replacing views that share a dependent view**
+  - dbt ran with 4 threads (profiles.yml), so stg_countries and stg_stations
+    (no dependency between them) started in the same second.
+  - dbt-postgres replaces a view like this: build <name>__dbt_tmp, rename the old
+    view to <name>__dbt_backup, rename tmp into place, then DROP ... CASCADE the
+    backup. The cascade also drops every view built on the old one; dbt rebuilds
+    them later in the same run.
+  - Both cascades reach fct_country_trends: it reads stg_stations directly and
+    stg_countries through fct_country_yearly_anomalies. Each thread locked part
+    of the shared chain and waited for the other, so Postgres killed one. On most
+    nights one thread finishes its drop first and the run passes.
+  - Ruled out: overlapping DAG runs (max_active_runs=1), and record_run_history,
+    which runs in parallel with dbt_run but only writes meta._run_history (no
+    AccessExclusiveLock).
+
+**Fix: threads: 1 for the climate_dbt profile (~/.dbt/profiles.yml)**
+  - The whole run is ~18 s, so 4 threads bought nothing. One thread removes the
+    race instead of making it rarer.
+  - Not chosen: materializing fct_country_trends as a table (fixes this graph,
+    but the race comes back the next time two views share a dependent); retrying
+    the task on failure (hides the race instead of removing it).
+  - Rerun of the 2026-12-03 run (cleared dbt_run with downstream): dbt run
+    "Concurrency: 1 threads", PASS=10; dbt test 16/16; ops agent re-reported.
+  - Caveat: profiles.yml is outside the repo, so a fresh clone won't inherit
+    threads: 1 (see Open).
+
+**The triage agent missed it**
+It read the failed task's log but answered that the cause wasn't in the log and
+suggested checking the compiled SQL. The DETAIL lines naming both processes and
+the lock were there. A deadlock means two writers collided: it is a concurrency
+failure, not a SQL bug. Prompt rule to add (see Open).
+
 ---
 
 ## Open / undecided (current)
@@ -1727,6 +1769,11 @@ task_id is the real choice (which failed task to read), so it stays a parameter.
 - Optional next steps (project is portfolio-ready): PRCP modeling (own
   completeness rule), dashboard redesign (dark theme / warming stripes), a dbt
   lineage-graph screenshot in the README.
+- Triage prompt: treat "deadlock detected" as a concurrency failure (look for
+  what else ran at that second: dbt threads, parallel tasks, overlapping runs),
+  not a SQL bug. It missed this on 2026-12-03.
+- threads: 1 lives in ~/.dbt/profiles.yml, outside the repo. Say it in the
+  README setup step, or pass --threads 1 in the DAG so it's versioned.
 
 ## Resolved (was open, now done)
 - Full backfill: all 491 loaded — DONE (2026-08-27, 52.5M rows).
@@ -1806,3 +1853,5 @@ task_id is the real choice (which failed task to read), so it stays a parameter.
   station-years (69.4%) — DONE (2026-10-25).
 - Agent v2: triage agent explains WHY a task failed (reads the task log),
   delegated from the ops agent — DONE (2026-11-29), tested on the failed run.
+- dbt deadlock between parallel view rebuilds fixed with threads: 1 — DONE
+  (2026-12-03).
